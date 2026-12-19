@@ -109,17 +109,81 @@ CLOUDFLARED_DOWNLOAD_URL = (
 )
 
 
+def _binary_works(binary):
+    if not binary or not os.path.exists(binary):
+        return False
+    try:
+        result = subprocess.run(
+            [binary, "--version"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=15,
+        )
+        return result.returncode == 0
+    except Exception:
+        return False
+
+
 def _get_cloudflared_binary():
-    binary = shutil.which("cloudflared")
-    if binary:
-        return binary
-    cache_dir = "/content" if os.path.isdir("/content") else os.path.expanduser("~/.cache")
-    binary = os.path.join(cache_dir, "cloudflared")
-    if not os.path.exists(binary):
-        logger.info("Downloading cloudflared for public URL...")
-        urllib.request.urlretrieve(CLOUDFLARED_DOWNLOAD_URL, binary)
-        os.chmod(binary, 0o755)
-    return binary
+    existing = shutil.which("cloudflared")
+    if _binary_works(existing):
+        return existing
+    candidates = [
+        "/content/cloudflared",
+        "/usr/local/bin/cloudflared",
+        os.path.join(os.path.expanduser("~"), ".cache", "cloudflared"),
+    ]
+    for candidate in candidates:
+        if _binary_works(candidate):
+            return candidate
+    errors = []
+    for candidate in candidates:
+        try:
+            directory = os.path.dirname(candidate)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
+            print(f"Downloading cloudflared to {candidate} ...", flush=True)
+            downloaded = False
+            curl = shutil.which("curl")
+            if curl:
+                result = subprocess.run(
+                    [
+                        curl,
+                        "-fL",
+                        "--retry",
+                        "3",
+                        "--connect-timeout",
+                        "30",
+                        "--max-time",
+                        "300",
+                        "-o",
+                        candidate,
+                        CLOUDFLARED_DOWNLOAD_URL,
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=330,
+                )
+                if result.returncode == 0:
+                    downloaded = True
+                else:
+                    errors.append(
+                        f"curl {candidate}: {(result.stderr or '').strip()[-300:]}"
+                    )
+            if not downloaded:
+                urllib.request.urlretrieve(CLOUDFLARED_DOWNLOAD_URL, candidate)
+            os.chmod(candidate, 0o755)
+            if _binary_works(candidate):
+                print(f"cloudflared ready: {candidate}", flush=True)
+                return candidate
+            errors.append(f"{candidate}: downloaded file could not be executed")
+        except Exception as exc:
+            errors.append(f"{candidate}: {exc}")
+    raise RuntimeError(
+        "Could not download/run cloudflared. " + " | ".join(errors)
+    )
 
 
 def _wait_until_server_ready(url, timeout=600):
@@ -135,51 +199,92 @@ def _wait_until_server_ready(url, timeout=600):
     return False
 
 
+def _try_cloudflared_tunnel(binary, local_url, extra_args, timeout=30):
+    command = [binary, "tunnel", "--url", local_url, "--no-autoupdate", *extra_args]
+    label = " ".join(extra_args) if extra_args else "default"
+    print(f"Starting Cloudflare tunnel ({label}) ...", flush=True)
+    proc = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    result = {"url": None}
+    output = []
+
+    def read_output():
+        for line in proc.stdout:
+            if result["url"] is not None:
+                continue
+            output.append(line.rstrip())
+            match = re.search(r"https://[-a-z0-9]+\.trycloudflare\.com", line)
+            if match:
+                result["url"] = match.group(0)
+
+    threading.Thread(target=read_output, daemon=True).start()
+    deadline = time.time() + timeout
+    while time.time() < deadline and result["url"] is None and proc.poll() is None:
+        time.sleep(0.2)
+    if result["url"] is not None:
+        return result["url"], proc
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    for line in output[-5:]:
+        print(f"[cloudflared] {line}", flush=True)
+    return None, None
+
+
 def start_cloudflare_public_url(app):
     local_url = getattr(app, "local_url", None)
     while not local_url:
         time.sleep(0.2)
         local_url = getattr(app, "local_url", None)
+    print(f"Waiting for local server at {local_url} ...", flush=True)
     if not _wait_until_server_ready(local_url):
-        logger.error("Local server did not become ready; skipping Cloudflare tunnel.")
+        message = "Local server did not become ready; skipping Cloudflare tunnel."
+        print(message, flush=True)
+        logger.error(message)
         return
+    print(f"Local server ready: {local_url}", flush=True)
     try:
         binary = _get_cloudflared_binary()
-        proc = subprocess.Popen(
-            [binary, "tunnel", "--url", local_url, "--no-autoupdate"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-
-        def _terminate_tunnel():
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-            except Exception:
-                pass
-
-        atexit.register(_terminate_tunnel)
     except Exception as exc:
-        logger.error(f"Could not start Cloudflare tunnel: {exc}")
+        message = f"Could not get cloudflared binary: {exc}"
+        print(message, flush=True)
+        logger.error(message)
         return
-    found_url = False
-    for line in proc.stdout:
-        if found_url:
-            continue
-        if "ERR" in line or "failed" in line.lower():
-            logger.warning(f"cloudflared: {line.strip()}")
-        match = re.search(r"https://[-a-z0-9]+\.trycloudflare\.com", line)
-        if match:
-            public_url = match.group(0)
-            found_url = True
+    attempts = [
+        [],
+        ["--protocol", "http2"],
+        ["--protocol", "http2", "--edge-ip-version", "4"],
+    ]
+    for extra_args in attempts:
+        public_url, proc = _try_cloudflared_tunnel(binary, local_url, extra_args)
+        if public_url:
+            def _terminate_tunnel(p=proc):
+                try:
+                    if p.poll() is None:
+                        p.terminate()
+                except Exception:
+                    pass
+
+            atexit.register(_terminate_tunnel)
             print("\n" + "=" * 70, flush=True)
             print(f"PUBLIC URL: {public_url}", flush=True)
             print("=" * 70 + "\n", flush=True)
             logger.info(f"PUBLIC URL: {public_url}")
-    if not found_url:
-        logger.error("Cloudflare tunnel failed to produce a public URL.")
+            return
+    message = "Could not create a Cloudflare public URL; see logs above."
+    print(message, flush=True)
+    logger.error(message)
 
 directories = [
     "downloads",
@@ -2923,6 +3028,7 @@ if __name__ == "__main__":
     # args = parser.parse_args(args_list)
 
     set_logging_level(args.verbosity_level)
+    print("Starting SoniTranslate ...", flush=True)
 
     for id_model in UVR_MODELS:
         download_manager(
@@ -2938,6 +3044,7 @@ if __name__ == "__main__":
     app = create_gui(args.theme, logs_in_gui=args.logs_in_gui)
 
     app.queue()
+    print("Starting Gradio server ...", flush=True)
 
     if args.public_url:
         threading.Thread(
